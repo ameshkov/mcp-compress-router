@@ -396,7 +396,7 @@ docker compose -f qa/docker-compose.yml logs mock-mcp-http
 
 | Feature file | Group | Covers |
 | --- | --- | --- |
-| `router-startup.feature` | `STARTUP` | Two-tool surface, compact catalog, disabled servers, startup without a server description |
+| `router-startup.feature` | `STARTUP` | Two-tool surface, compact catalog, disabled servers, startup without a server description, and a startup that survives a cache write blocked by another holder |
 | `tool-schema.feature` | `SCHEMA` | `get_tool_schema` results, list mode, and guided errors |
 | `tool-invocation.feature` | `INVOKE` | `invoke_tool` round trips, error passthrough, validation, execution timeout |
 | `cli-management.feature` | `CLI` | `list`, `tools`, and enable/disable |

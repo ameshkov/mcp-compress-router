@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 /**
  * Options controlling how {@link withFileLock} waits for and reclaims a
@@ -31,10 +32,67 @@ const DEFAULT_STALE_MS = 10_000;
 const DEFAULT_RETRY_DELAY_MS = 25;
 
 /**
+ * Error codes from creating the exclusive lock file that mean "another
+ * holder owns the lock, or is releasing it right now" rather than
+ * "locking is impossible".
+ *
+ * POSIX reports the first case as EEXIST. Windows reports a name that is
+ * still being deleted (the previous holder released the lock between the
+ * failed create and this attempt) as EPERM or EACCES, and a concurrent
+ * file scanner can produce EBUSY; retrying all of them keeps a transient
+ * condition from becoming a fatal startup error.
+ */
+const CONTENTION_ERROR_CODES = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
+
+/**
+ * How long (ms) a create refused with an ambiguous code is retried.
+ *
+ * EPERM, EACCES, and EBUSY may mean "the name is still being deleted"
+ * (which clears within microseconds) or "this directory cannot be
+ * written at all". Retrying them for the full lock timeout would turn a
+ * permanent permission problem into a long stall once per stored
+ * credential entry, so they get a short window and then fail with their
+ * own error, which names the real reason.
+ */
+const AMBIGUOUS_ERROR_RETRY_MS = 1_000;
+
+/**
  * Type guard for Node.js system errors that carry a `code` property.
  */
-function isNodeError(err: unknown): err is NodeJS.ErrnoException {
+function isNodeError(err: unknown): err is NodeJS.ErrnoException & { code: string } {
   return err instanceof Error && typeof (err as NodeJS.ErrnoException).code === 'string';
+}
+
+/**
+ * Records a create refusal that may be transient and throws it once it
+ * outlives {@link AMBIGUOUS_ERROR_RETRY_MS}.
+ *
+ * EEXIST means a live holder, so it resets the window. EPERM, EACCES,
+ * and EBUSY mean either a name that is still being deleted or a
+ * directory that cannot be written; a run of them longer than the
+ * settle window is the latter.
+ *
+ * @param code - The errno code of the refusal.
+ * @param since - Start of the current ambiguous run, 0 when none.
+ * @param err - The original error, rethrown when the window is spent.
+ * @returns The updated start of the ambiguous run.
+ * @throws The original error when the ambiguous run is too long.
+ */
+function trackAmbiguousRefusal(
+  code: string,
+  since: number,
+  err: NodeJS.ErrnoException & { code: string },
+): number {
+  if (code === 'EEXIST') {
+    return 0;
+  }
+  if (since === 0) {
+    return Date.now();
+  }
+  if (Date.now() - since >= AMBIGUOUS_ERROR_RETRY_MS) {
+    throw err;
+  }
+  return since;
 }
 
 /**
@@ -109,21 +167,33 @@ async function acquireLock(
   retryDelayMs: number,
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
+  // Start of the current run of ambiguous refusals (see
+  // AMBIGUOUS_ERROR_RETRY_MS). A real EEXIST contention resets it: the
+  // holder was there, so a following EPERM is most likely its delete.
+  let ambiguousSince = 0;
 
   for (;;) {
     const token = randomUUID();
+    let handle: fs.FileHandle | undefined;
     try {
-      const handle = await fs.open(lockPath, 'wx', 0o600);
+      handle = await fs.open(lockPath, 'wx', 0o600);
+    } catch (err) {
+      // Only a refused create means contention. A failed write or close
+      // happens on a file this attempt already created and must not be
+      // retried against our own lock.
+      if (!isNodeError(err) || !CONTENTION_ERROR_CODES.has(err.code)) {
+        throw err;
+      }
+      ambiguousSince = trackAmbiguousRefusal(err.code, ambiguousSince, err);
+    }
+
+    if (handle) {
       try {
         await handle.writeFile(`${process.pid} ${Date.now()} ${token}\n`);
       } finally {
         await handle.close();
       }
       return token;
-    } catch (err) {
-      if (!isNodeError(err) || err.code !== 'EEXIST') {
-        throw err;
-      }
     }
 
     if (Date.now() >= deadline) {
@@ -140,7 +210,9 @@ async function acquireLock(
         await fs.rename(lockPath, reclaimPath);
       } catch (err) {
         if (isNodeError(err) && err.code === 'ENOENT') {
-          // Another waiter reclaimed the stale lock first; retry now.
+          // Another waiter reclaimed the stale lock first: wait before
+          // the next attempt, so an unwritable directory cannot spin.
+          await sleep(retryDelayMs + Math.floor(Math.random() * retryDelayMs));
           continue;
         }
         throw err;
@@ -169,6 +241,11 @@ async function isStale(lockPath: string, staleMs: number): Promise<boolean> {
   } catch (err) {
     if (isNodeError(err) && err.code === 'ENOENT') {
       return true;
+    }
+    if (isNodeError(err) && CONTENTION_ERROR_CODES.has(err.code)) {
+      // The lock is mid-deletion and cannot be inspected. Treat it as
+      // live so the caller waits and retries instead of failing.
+      return false;
     }
     throw err;
   }
@@ -199,13 +276,4 @@ async function releaseLock(lockPath: string, token: string): Promise<void> {
   } catch {
     // The lock file is already gone; nothing to release.
   }
-}
-
-/**
- * Waits for the given number of milliseconds.
- *
- * @param ms - Delay in milliseconds.
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

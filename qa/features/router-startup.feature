@@ -34,3 +34,13 @@ Scenario: A server without a description does not stop the router
   Then the "get_tool_schema" description contains the bullet "- stdio-mock (6 tools)"
   And that bullet has no description after the tool count
   And the description lists no tool names
+
+@TC-STARTUP-5
+Scenario: A cache write blocked by another holder does not stop the router
+  Given I added the streamable-http mock server with "pnpm qa:router add http-mock --description 'QA streamable-http mock' http://mock-mcp-http:3100/mcp"
+  And I held the credentials lock with "( while true; do touch qa/home/credentials.json.lock; sleep 1; done ) & echo $! > /tmp/qa-lock.pid"
+  When I list the router tools with "pnpm qa:probe --list --verbose"
+  Then the output lists exactly "get_tool_schema" and "invoke_tool"
+  And the "get_tool_schema" description contains the bullet "- http-mock (7 tools) - QA streamable-http mock"
+  And the stderr output contains "Failed to cache auth requirement"
+  And I released the credentials lock with "kill $(cat /tmp/qa-lock.pid); rm -f qa/home/credentials.json.lock /tmp/qa-lock.pid"
