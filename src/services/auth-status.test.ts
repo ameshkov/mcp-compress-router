@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import * as http from 'node:http';
 import * as fs from 'node:fs/promises';
@@ -291,5 +291,33 @@ describe('persistAuthRequirements', () => {
 
     const store = await readCredentials(configPath);
     expect(store['auth-fixture']?.serverUrl).toBe(authFixture.url + '/');
+  });
+
+  it('stops after the first failed cache write', async () => {
+    // A directory in place of credentials.json makes every store access
+    // fail. The cache refresh is best-effort: it logs one warning and
+    // stops, because the remaining servers share the same store. A
+    // store that cannot be read is still fatal when the OAuth provider
+    // reads it during connect - that path is covered by the connect
+    // tests, not here.
+    await fs.mkdir(path.join(tmpDir, 'credentials.json'));
+    const servers = [fixtureServer(), { ...fixtureServer(), name: 'second-fixture' }];
+
+    const messages: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: unknown) => {
+      messages.push(typeof chunk === 'string' ? chunk : String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    try {
+      await expect(
+        persistAuthRequirements(configPath, servers, new Logger('warn')),
+      ).resolves.toBeUndefined();
+    } finally {
+      stderrSpy.mockRestore();
+    }
+
+    const warnings = messages.filter((m) => m.includes('Failed to cache auth requirement'));
+    expect(warnings).toHaveLength(1);
   });
 });

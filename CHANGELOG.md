@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed router startup aborting on Windows when creating the
+  cross-process lock file or renaming `credentials.json` hits a
+  transient `EPERM`, `EACCES`, or `EBUSY` (a name that is still being
+  deleted, or a file a scanner holds open for a moment): both now retry
+  instead of failing. A refusal that outlives a short settle window
+  still fails with its own error, so a store that cannot be written is
+  reported instead of stalling startup. A failed write of the cached
+  auth requirement is logged and skipped, since that cache only feeds
+  the `list` command and must not take every downstream server down
+  with it.
+
 ## [v4.0.2] - 2026-11-10
 
 ### Fixed
